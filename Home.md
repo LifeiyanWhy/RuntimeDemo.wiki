@@ -189,3 +189,259 @@ ViewController.h
 > -[ViewController touchButton]: unrecognized selector sent to instance 0x7fe3d1c0b200
 
 此异常表示选择子最终未能得到处理。
+## Runtime的应用
+### 一、给关联对象添加属性
+&emsp;&emsp;很多时候我们需要通过“分类机制”将类的实现代码分模块写，使得代码便于管理，或者有时候我们会想为某个系统类添加一个属性，但是因为要添加一个属性就继承一个类似乎有些麻烦，这个时候我们就想能不能通过分类给它添加一个属性。但是我们会发现分类中是不能声明属性的。  
+下面我们就来看看为什么不能在分类中添加属性：
+
+```
+//创建一个 UIView 的分类
+//UIView+category.h
+@interface UIView (category)
+//为这个分类添加一个属性
+@property(nonatomic,copy) NSString *viewName;
+@end
+```
+如果不手动在 .m 为这个属性添加存取方法，我们会发现会有以下警告信息
+> Property 'viewName' requires method 'setViewName:' to be defined - use @dynamic or provide a method implementation in this category  
+Property 'viewName' requires method 'viewName' to be defined - use @dynamic or provide a method implementation in this category
+
+以上警告信息告诉我们需要为 viewName 属性添加set ,get方法，或者用  @dynamic 修饰该属性（ @dynamic 修饰表示被修饰属性不需要自动添加存取方法），这就说明系统并不会为分类中声明的属性添加存取方法。那我们试着在 .m 文件中为这个属性添加存取方法：
+
+```
+#import "UIView+category.h"
+#import <objc/runtime.h>
+
+@implementation UIView (category)
+-(void)setViewName:(NSString *)viewName{
+    self.viewName = viewName;    //分类中不能通过下划线访问属性
+}
+-(NSString *)viewName{
+    return self.viewName;
+}
+@end
+
+viewController.m
+
+UIView *view = [[UIView alloc] initWithFrame:self.view.frame];
+[self.view addSubview:view];
+view.viewName = @"runtimeTestView";
+NSLog(@"%@",view.viewName);
+
+```
+在分类中不能通过下划线访问属性，而在 setViewName: 方法中再使用 self.viewName = viewName 赋值显然会导致死循环（self.viewName会调用set方法），运行以上代码我们会发现程序因陷入死循环而crash，调取一下当前的函数调用栈会发现一直在调用 setViewName: 方法：
+>  frame #169392: 0x000000010d1fe05f RuntimeTest`-[UIView(self=0x00007fa61b503110, _cmd="setViewName:", viewName=0x000000010d200130) setViewName:] at UIView+category.m:14
+    frame #169393: 0x000000010d1fe05f RuntimeTest`-[UIView(self=0x00007fa61b503110, _cmd="setViewName:", viewName=0x000000010d200130) setViewName:] at UIView+category.m:14
+    frame #169394: 0x000000010d1fe05f RuntimeTest`-[UIView(self=0x00007fa61b503110, _cmd="setViewName:", viewName=0x000000010d200130) setViewName:] at UIView+category.m:14
+    frame #169395: 0x000000010d1fe05f RuntimeTest`-[UIView(self=0x00007fa61b503110, _cmd="setViewName:", viewName=0x000000010d200130) setViewName:] at UIView+category.m:14
+    
+&emsp;&emsp;接下来我们看一下如何用runtime来解决这个问题——通过下面这个方法为类添加关联对象：
+
+```
+/** 
+ * Sets an associated value for a given object using a given key and association policy.
+ * 
+ * @param object The source object for the association.
+ * @param key The key for the association.
+ * @param value The value to associate with the key key for object. Pass nil to clear an existing association.
+ * @param policy The policy for the association. For possible values, see “Associative Object Behaviors.”
+ * 
+ * @see objc_setAssociatedObject
+ * @see objc_removeAssociatedObjects
+ */
+OBJC_EXPORT void
+objc_setAssociatedObject(id _Nonnull object, const void * _Nonnull key,
+                         id _Nullable value, objc_AssociationPolicy policy)
+```
+以上是官方文档中给出的解释，根据给定的 key 和给定的内存管理策略为给定对象添加关联对象。四个参数分别是要添加属性的对象、关联对象的 key 、关联的对象、内存管理策略（也就是属性关键字）。   
+内存管理策略（枚举类型）与正常声明属性一样，选择需要的属性的关键字，对应相应的内存管理策略
+
+```
+typedef OBJC_ENUM(uintptr_t, objc_AssociationPolicy) {
+    OBJC_ASSOCIATION_ASSIGN = 0,           /**< Specifies a weak reference to the associated object. */
+    OBJC_ASSOCIATION_RETAIN_NONATOMIC = 1, /**< Specifies a strong reference to the associated object. 
+                                            *   The association is not made atomically. */
+    OBJC_ASSOCIATION_COPY_NONATOMIC = 3,   /**< Specifies that the associated object is copied. 
+                                            *   The association is not made atomically. */
+    OBJC_ASSOCIATION_RETAIN = 01401,       /**< Specifies a strong reference to the associated object.
+                                            *   The association is made atomically. */
+    OBJC_ASSOCIATION_COPY = 01403          /**< Specifies that the associated object is copied.
+                                            *   The association is made atomically. */
+};
+```
+看完这个函数，我们来举个例子
+```
+//其他地方不变，在分类的 .m 文件中添加如下代码
+#import "UIView+category.h"
+#import <objc/runtime.h>
+
+@implementation UIView (category)
+//将该属性用 dynamic 修饰，告诉编译器不用自动为该属性添加存取方法，这样就不会有警告信息
+@dynamic viewName;
+//关联对象对应的 key
+static char kViewNameKey;
+
+-(void)setViewName:(NSString *)viewName{
+    //添加关联对象
+    objc_setAssociatedObject(self, &kViewNameKey, viewName,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+-(NSString *)viewName{
+    //根据唯一 key 获取该属性（也就是所添加的关联对象）；
+    return objc_getAssociatedObject(self, &kViewNameKey);
+}
+@end
+```
+运行结果如下：
+> 2018-10-27 15:14:11.076839+0800 RuntimeTest[1916:1662387] runtimeTestView
+
+显然成功地在分类中为view添加了一个可正常存取的属性。
+### NSCoding自动归档和自动解档
+实现 NSCoding 自动归档和自动解档的关键在于 runtime 提供的一个函数：
+
+```
+/** 
+ * Describes the instance variables declared by a class.
+ * 
+ * @param cls The class to inspect.
+ * @param outCount On return, contains the length of the returned array. 
+ *  If outCount is NULL, the length is not returned.
+ * 
+ * @return An array of pointers of type Ivar describing the instance variables declared by the class. 
+ *  Any instance variables declared by superclasses are not included. The array contains *outCount 
+ *  pointers followed by a NULL terminator. You must free the array with free().
+ * 
+ *  If the class declares no instance variables, or cls is Nil, NULL is returned and *outCount is 0.
+ */
+OBJC_EXPORT Ivar _Nonnull * _Nullable
+class_copyIvarList(Class _Nullable cls, unsigned int * _Nullable outCount) 
+    OBJC_AVAILABLE(10.5, 2.0, 9.0, 1.0, 2.0);
+```
+从文档可以看出，这个函数用于描述类的实例变量（包括所有属性和变量（@interface{//包括这里声明的变量}）），两个参数分别是要描述的类和返回数组的长度，函数返回值是一个包含了所有属性和变量的数组。下面我们验证一下它是否真的有这个功能：
+
+```
+//创建一个名为 RTMPerson 的类
+//在 .h 文件中声明一下属性
+@interface RTMPerson : NSObject{
+    NSString *address;
+}
+@property(nonatomic,copy) NSString *name;
+@property(nonatomic,copy) NSString *number;
+@property(nonatomic,assign) NSInteger age;
+@end
+
+在viewController中调用
+RTMPerson *person = [[RTMPerson alloc] init];
+unsigned int count = 0;
+Ivar *personvar = class_copyIvarList([person class], &count);
+for (int i = 0; i < count; i++) {
+    NSLog(@"%s",ivar_getName(personvar[i]));
+    //获取到的是一个C语言字符串，需要转成NSString
+    NSLog(@"%@",[NSString stringWithUTF8String:ivar_getName(personvar[i])]);
+}
+```
+运行结果
+```
+2018-10-27 16:19:41.372623+0800 RuntimeTest[2547:2370122] address
+2018-10-27 16:19:41.372793+0800 RuntimeTest[2547:2370122] address
+2018-10-27 16:19:41.372904+0800 RuntimeTest[2547:2370122] _name
+2018-10-27 16:19:41.373027+0800 RuntimeTest[2547:2370122] _name
+2018-10-27 16:19:41.373142+0800 RuntimeTest[2547:2370122] _number
+2018-10-27 16:19:41.373257+0800 RuntimeTest[2547:2370122] _number
+2018-10-27 16:19:41.373381+0800 RuntimeTest[2547:2370122] _age
+2018-10-27 16:19:41.373498+0800 RuntimeTest[2547:2370122] _age
+```
+可以看到的确是遍历到了所有属性包括变量，这样的话我们就可以用它的这个功能来遍历类的所有属性，以达到自动归档和自动解档的效果。接下来我们对上面那个 RTMPerson 进行归档解档，如下：
+
+```
+//同样需要引入runtime头文件
+-(instancetype)initWithCoder:(NSCoder *)aDecoder{
+    if (self = [super init]) {
+        unsigned int count = 0;
+        Ivar *selfIvar = class_copyIvarList([self class], &count);
+        for (int i = 0;i < count; i++) {
+            NSString *key = [NSString stringWithUTF8String:ivar_getName(selfIvar[i])];
+            [self setValue:[aDecoder decodeObjectForKey:key] forKey:key];
+        }
+    }
+    return self;
+}
+-(void)encodeWithCoder:(NSCoder *)aCoder{
+    unsigned int outCount;
+    Ivar * ivars = class_copyIvarList([self class], &outCount);
+    for (int i = 0; i < outCount; i ++) {
+        Ivar ivar = ivars[i];
+        NSString * key = [NSString stringWithUTF8String:ivar_getName(ivar)];
+        [aCoder encodeObject:[self valueForKey:key] forKey:key];
+    }
+}
+
+//在viewcontroller中试一下有没有归档成功
+    RTMPerson *person = [[RTMPerson alloc] init];
+    person.name = @"runtime";
+    person.number = @"666666";
+    person.age = 10;
+    NSData *data = [NSKeyedArchiver archivedDataWithRootObject:person];
+    RTMPerson *newPerson = [NSKeyedUnarchiver unarchiveObjectWithData:data];
+    NSLog(@"====%@ %ld",newPerson.name,(long)newPerson.age);
+```
+运行结果如下
+
+```
+2018-10-27 16:52:05.869214+0800 RuntimeTest[3142:2726449] ====runtime 10
+```
+显然已经成功实现了自动归档解档，方便许多。
+### 字典转模型
+先来看看这个函数
+```
+/** 
+ * Describes the properties declared by a class.
+ * 
+ * @param cls The class you want to inspect.
+ * @param outCount On return, contains the length of the returned array. 
+ *  If \e outCount is \c NULL, the length is not returned.        
+ * 
+ * @return An array of pointers of type \c objc_property_t describing the properties 
+ *  declared by the class. Any properties declared by superclasses are not included. 
+ *  The array contains \c *outCount pointers followed by a \c NULL terminator. You must free the array with \c free().
+ * 
+ *  If \e cls declares no properties, or \e cls is \c Nil, returns \c NULL and \c *outCount is \c 0.
+ */
+OBJC_EXPORT objc_property_t _Nonnull * _Nullable
+class_copyPropertyList(Class _Nullable cls, unsigned int * _Nullable outCount)
+    OBJC_AVAILABLE(10.5, 2.0, 9.0, 1.0, 2.0);
+```
+与上面提到的 class_copyIvarList() 类似，不同的是class_copyPropertyList() 用来描述对象的所有属性，不包括变量，返回值是包含了所有属性的数组。我们可以利用这个函数，用以下方法实现用字典初始化一个对象，也就是字典转模型：
+
+```
+- (instancetype)initWithDict:(NSDictionary *)dict {
+    self = [super init];
+    if (self) {
+        //存放所有属性名
+        NSMutableArray * keys = [NSMutableArray array];
+        unsigned int count = 0;
+        //获取所有属性
+        objc_property_t * selfProperty = class_copyPropertyList([self class], &count);
+        for (int i = 0; i < count; i ++) {
+            //将获取到的属性转换为NSString类型
+            NSString * propertyName = [NSString stringWithUTF8String:property_getName(selfProperty[i])];
+            //添加到keys
+            [keys addObject:propertyName];
+        }
+        free(selfProperty);
+        for (NSString * key in keys) {
+            //如果字典中没有该属性的值则不进行赋值语句
+            if ([dict valueForKey:key] == nil) continue;
+            //如果有，赋值
+            [self setValue:[dict valueForKey:key] forKey:key];
+        }
+    }
+    return self;
+    
+//viewcontroll中调用
+RTMPerson *person2 = [[RTMPerson alloc] initWithDict:@{@"name":@"zhangsan",@"number":@"888888",@"age":@10}];
+NSLog(@"name=%@ number=%@ age=%ld",person2.name,person2.number,(long)person2.age);
+}
+```
+运行结果
+> 2018-10-27 17:54:47.106223+0800 RuntimeTest[3734:3382900] name=zhangsan number=888888 age=10
